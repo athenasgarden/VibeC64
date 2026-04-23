@@ -95,59 +95,64 @@ class SyntaxChecker:
             if not stripped:
                 continue
             m = LINE_RE.match(stripped)
-            if not m:
+            if movie_path := m:
+                num = int(movie_path.group(1))
+                if not (0 <= num <= 63999):
+                    self._add_issue(num, 'ERROR', f"Line number {num} out of range (0-63999)")
+                if num in self.line_map:
+                    self._add_issue(num, 'ERROR', f"Duplicate line number {num}")
+                content = movie_path.group(2)
+                bl = BasicLine(number=num, raw=raw, content=content)
+                bl.tokens = self._tokenize(content)
+                self.lines.append(bl)
+                self.line_map[num] = bl
+            else:
                 self._add_issue(None, 'ERROR', f"Missing/invalid line number on line {idx+1}: '{raw}'")
                 continue
-            num = int(m.group(1))
-            if not (0 <= num <= 63999):
-                self._add_issue(num, 'ERROR', f"Line number {num} out of range (0-63999)")
-            if num in self.line_map:
-                self._add_issue(num, 'ERROR', f"Duplicate line number {num}")
-            content = m.group(2)
-            bl = BasicLine(number=num, raw=raw, content=content)
-            bl.tokens = self._tokenize(content)
-            self.lines.append(bl)
-            self.line_map[num] = bl
 
     def _tokenize(self, content: str) -> List[str]:
+        """
+        Tokenizes the content of a BASIC line into a list of strings.
+        Optimized to use find() and slicing instead of character-by-character loops.
+        """
         tokens: List[str] = []
         i = 0
-        in_string = False
-        current = ''
+        length = len(content)
         operator_chars = ':;,()=<>+-*/^'
-        while i < len(content):
+
+        while i < length:
             c = content[i]
-            if c == '"':
-                current += c
-                i += 1
-                # collect until closing quote
-                while i < len(content):
-                    current += content[i]
-                    if content[i] == '"':
-                        i += 1
-                        break
-                    i += 1
-                tokens.append(current)
-                current = ''
-                continue
+
             if c.isspace():
-                if current:
-                    tokens.append(current)
-                    current = ''
                 i += 1
                 continue
-            # separators & operators we treat as individual tokens
+
+            if c == '"':
+                # find closing quote
+                end_quote = content.find('"', i + 1)
+                if end_quote == -1:
+                    tokens.append(content[i:])
+                    break
+                else:
+                    tokens.append(content[i:end_quote + 1])
+                    i = end_quote + 1
+                    continue
+
             if c in operator_chars:
-                if current:
-                    tokens.append(current)
-                    current = ''
                 tokens.append(c)
                 i += 1
                 continue
-            current += c
-            i += 1
-        if current:
-            tokens.append(current)
+
+            # Scan for next boundary: space, quote, or operator
+            # This is significantly faster for long identifiers/keywords
+            start = i
+            while i < length:
+                c = content[i]
+                if c.isspace() or c == '"' or c in operator_chars:
+                    break
+                i += 1
+            tokens.append(content[start:i])
+
         return tokens
 
     def validate(self):
@@ -448,7 +453,7 @@ class SyntaxChecker:
         if not expr_tokens:
             return
         parser = ExpressionParser(self, expr_tokens, line_no)
-        result_type = parser.parse_expression()
+        parser.parse_expression()
         # Record type info if assignment target processed earlier via _check_expressions
         # Type mismatch detection for '+' happens inside parser; here we could add more global checks if needed.
 
@@ -538,7 +543,7 @@ class SyntaxChecker:
                 if self.enable_reachability_warnings:
                     self._add_issue(ln, 'WARN', 'Unreachable line (no control-flow path)')
 
-    def report(self, print_errors: bool = True, return_warnings: bool = True) -> Tuple[int,int]:
+    def report(self, print_errors: bool = True, return_warnings: bool = True) -> str:
         """Return a human-readable text report of all issues.
 
         Previously this method returned (errors, warnings) counts. It now
@@ -587,37 +592,37 @@ class SyntaxChecker:
     # --------------- GOSUB / RETURN Matching ---------------
     def _check_gosub_return(self):
         # Collect all GOSUB target line numbers
+        return_lines = []
         for bl in self.lines:
             tokens_before_rem = []
             for t in bl.tokens:
-                if t.upper() == 'REM':
+                u = t.upper()
+                if u == 'REM':
                     break
-                tokens_before_rem.append(t)
-            upper = [t.upper() for t in tokens_before_rem]
-            for i,tok in enumerate(upper):
+                tokens_before_rem.append(u)
+                if u == 'RETURN':
+                    return_lines.append(bl.number)
+
+            for i, tok in enumerate(tokens_before_rem):
                 if tok == 'GOSUB':
-                    if i+1 >= len(upper) or not upper[i+1].isdigit():
-                        self._add_issue(bl.number,'ERROR','GOSUB without target line')
+                    if i + 1 >= len(bl.tokens) or not bl.tokens[i + 1].isdigit():
+                        self._add_issue(bl.number, 'ERROR', 'GOSUB without target line')
                     else:
-                        tgt = int(upper[i+1])
+                        tgt = int(bl.tokens[i + 1])
                         self.gosub_targets.add(tgt)
-        # For each target line, ensure there's a RETURN after it
-        for tgt in sorted(self.gosub_targets):
-            has_return = False
-            for bl in self.lines:
-                if bl.number < tgt:
-                    continue
-                # stop scanning if we reach next subroutine start (another target) and haven't found RETURN yet? We still continue; single RETURN suffices.
-                tokens_before_rem = []
-                for t in bl.tokens:
-                    if t.upper() == 'REM':
-                        break
-                    tokens_before_rem.append(t)
-                if any(t.upper() == 'RETURN' for t in tokens_before_rem):
-                    has_return = True
-                    break
-            if not has_return:
-                self._add_issue(None,'ERROR',f"Missing RETURN for GOSUB target line {tgt}")
+
+        if not return_lines and self.gosub_targets:
+            for tgt in self.gosub_targets:
+                self._add_issue(None, 'ERROR', f"Missing RETURN for GOSUB target line {tgt}")
+        elif return_lines:
+            # For each target line, ensure there's a RETURN at or after it
+            # We can use binary search for even better performance if return_lines is large
+            import bisect
+            for tgt in sorted(self.gosub_targets):
+                idx = bisect.bisect_left(return_lines, tgt)
+                if idx == len(return_lines):
+                    self._add_issue(None, 'ERROR', f"Missing RETURN for GOSUB target line {tgt}")
+
         # Detect stray RETURN with no preceding GOSUB target line at all
         if not self.gosub_targets:
             for bl in self.lines:
@@ -683,7 +688,7 @@ class ExpressionParser:
         tok = self.peek()
         if tok and tok.upper() in ('=','<','>','<=','>=','<>'):
             self.advance()
-            right = self.parse_add()
+            self.parse_add()
             # relational result numeric (treated as boolean numeric)
             return 'numeric'
         return left
@@ -760,16 +765,20 @@ class ExpressionParser:
             return inner
         # String literal
         if self.c._is_string(tok):
-            self.advance(); return 'string'
+            self.advance()
+            return 'string'
         # Number literal
         if self.c._is_number(tok):
-            self.advance(); return 'numeric'
+            self.advance()
+            return 'numeric'
         # Built-in constant PI
         if u == 'PI':
-            self.advance(); return 'numeric'
+            self.advance()
+            return 'numeric'
         # Identifier / function / array
         if self.c._is_identifier(tok):
-            name = tok.upper(); self.advance()
+            name = tok.upper()
+            self.advance()
             # Array or function call if next token '('
             if self.peek() == '(':
                 self.advance()  # consume '('
@@ -781,9 +790,11 @@ class ExpressionParser:
                         arg_type = self.parse_or()
                         args.append(arg_type)
                         if self.peek() == ',':
-                            self.advance(); continue
+                            self.advance()
+                            continue
                         elif self.peek() == ')':
-                            self.advance(); break
+                            self.advance()
+                            break
                         else:
                             self.c._add_issue(self.line_no,'ERROR', 'Function/array call missing closing )')
                             break
@@ -805,8 +816,10 @@ class ExpressionParser:
 
     def infer_var_type(self, name: str) -> str:
         # Derive type from suffix
-        if name.endswith('$'): return 'string'
-        if name.endswith('%'): return 'numeric'  # treat integer as numeric
+        if name.endswith('$'):
+            return 'string'
+        if name.endswith('%'):
+            return 'numeric'  # treat integer as numeric
         # Use recorded type if available
         return self.c.var_types.get(name,'numeric')
 
@@ -880,8 +893,6 @@ def main(argv: List[str]):
         sys.exit(2)
     path = argv[1]
     args = argv[2:]
-    no_reach = '--no-reach' in args
-    reach_arg = next((a for a in args if a.startswith('--reach=')), None)
     want_json = '--json' in args
     if want_json:
         data = check_file(path, return_structured=True)
